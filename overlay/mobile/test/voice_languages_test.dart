@@ -190,18 +190,31 @@ void main() {
       'expires_at': now.add(const Duration(minutes: 2)).toIso8601String(),
       'result': {'description': 'A desk and a silver laptop.'},
     };
+    var recordedQuestion = false;
     final client = MockClient((request) async {
-      return http.Response(switch (request.url.path) {
+      if (request.url.path == '/questions') {
+        final body = jsonDecode(utf8.decode(request.bodyBytes)) as Map<String, dynamic>;
+        expect(request.method, 'POST');
+        expect(body['analysis_id'], 'saved');
+        expect(body['question'], 'What’s in front of me?');
+        expect(body.containsKey('session_id'), isFalse);
+        recordedQuestion = true;
+      }
+      // Match the production server's UTF-8 JSON encoding (including ’).
+      final response = switch (request.url.path) {
         '/status' => '{"schema_version":4}',
         '/sessions' => '{"id":"session"}',
         '/analyses/saved' => jsonEncode(source),
         '/questions' => jsonEncode({
           'id': 'stored-question', 'analysis_id': 'saved',
-          'question': jsonDecode(request.body)['question'],
+          'question': jsonDecode(utf8.decode(request.bodyBytes))['question'],
           'answer': 'A desk and a silver laptop.', 'language': 'en',
         }),
         _ => throw StateError('Unexpected endpoint: ${request.url.path}'),
-      }, 200);
+      };
+      return http.Response.bytes(utf8.encode(response), 200, headers: {
+        'content-type': 'application/json; charset=utf-8',
+      });
     });
     final store = AppStore(
       apiFactory: (settings) => WorldApi(settings, client: client),
@@ -215,6 +228,8 @@ void main() {
 
     await store.ask('What’s in front of me?');
 
+    expect(recordedQuestion, isTrue);
+    expect(store.error, isNull);
     expect(store.answer?.analysisId, 'saved');
     expect(store.answer?.json['id'], 'stored-question');
     expect(store.answer?.text, 'A desk and a silver laptop.');

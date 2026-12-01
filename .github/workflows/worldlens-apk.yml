@@ -1,23 +1,18 @@
-name: Build WorldLens 0.8.3 Android APK
+name: Validate WorldLens 0.8.3 Flutter tests
 
-# Use a dedicated build branch. Do not change the team's default branch.
 on:
   push:
     branches:
-      - worldlens-0.8.3-apk
+      - worldlens-0.8.3-validation
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: worldlens-android-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  android:
+  validation:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 12
     defaults:
       run:
         shell: bash
@@ -25,15 +20,23 @@ jobs:
     env:
       FLUTTER_VERSION: '3.47.6'
     steps:
-      - name: Check out exact project revision
+      - name: Check out validation revision
         uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - name: Reconstruct exact corrected source
+      - name: Verify unchanged application source and updated test fixture
         working-directory: .
         run: |
           set -euo pipefail
+          python3 - <<'PY'
+          import json
+          a=json.load(open('mobile-build-sha256.json'))
+          b=json.load(open('mobile-sha256.json'))
+          assert set(a)==set(b)
+          assert [p for p in a if a[p]!=b[p]] == ['mobile/test/voice_languages_test.dart']
+          print('All compiled application-source file hashes are unchanged from the signed APK build.')
+          PY
           git init source
           git -C source remote add origin https://github.com/husse1n10/WorldLens_describe-the-world.git
           git -C source -c core.autocrlf=false fetch --depth 1 origin 62a7a0831e824e895bbbc13e986a87216db62bfb
@@ -42,13 +45,7 @@ jobs:
           cp -a overlay/mobile/. source/mobile/
           python3 verify_mobile.py source mobile-sha256.json
 
-      - name: Configure the JDK
-        uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      - name: Install the project's Flutter SDK
+      - name: Install the same Flutter SDK
         run: |
           set -euo pipefail
           git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
@@ -57,82 +54,11 @@ jobs:
           "$RUNNER_TEMP/flutter/bin/flutter" config --no-analytics
           "$RUNNER_TEMP/flutter/bin/flutter" precache --android
 
-      - name: Prepare Android SDK
-        run: |
-          set -euo pipefail
-          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          if [[ ! -d "$sdk" ]]; then
-            echo "Configured SDK path unavailable: $sdk"
-            if [[ -d /usr/local/lib/android/sdk ]]; then
-              sdk=/usr/local/lib/android/sdk
-            else
-              echo "Android SDK directory not found on the runner."
-              exit 1
-            fi
-          fi
-          echo "Android SDK: $sdk"
-          manager="$(command -v sdkmanager || true)"
-          if [[ -z "$manager" ]]; then
-            manager="$(find "$sdk/cmdline-tools" -maxdepth 4 -type f -name sdkmanager -perm -u+x -print 2>/dev/null | sort -V | tail -1 || true)"
-          fi
-          if [[ -z "$manager" || ! -x "$manager" ]]; then
-            echo "Android command-line tools unavailable."
-            ls -la "$sdk" "$sdk/cmdline-tools" || true
-            exit 1
-          fi
-          echo "sdkmanager: $manager"
-          export ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk"
-          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$sdk" "$sdk" >> "$GITHUB_ENV"
-          dirname "$manager" >> "$GITHUB_PATH"
-          "$manager" --sdk_root="$sdk" --version
-          "$manager" --sdk_root="$sdk" "platforms;android-35" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
-          flutter config --android-sdk "$sdk"
-          flutter doctor -v || true
-
       - name: Resolve pinned Dart dependencies
         run: flutter pub get
 
-      - name: Analyze Flutter source
-        id: analyze
-        continue-on-error: true
+      - name: Analyze corrected source
         run: flutter analyze
 
       - name: Run Flutter tests
-        id: tests
-        continue-on-error: true
         run: flutter test
-
-      - name: Compile a signed debug APK
-        run: flutter build apk --debug
-
-      - name: Verify actual APK and compute checksum
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/worldlens-apk"
-          apk="$RUNNER_TEMP/worldlens-apk/WorldLens-0.8.3-debug.apk"
-          cp build/app/outputs/flutter-apk/app-debug.apk "$apk"
-          test -s "$apk"
-          unzip -tq "$apk"
-          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-          signer="$sdk/build-tools/36.0.0/apksigner"
-          "$signer" verify --verbose --print-certs "$apk"
-          (cd "$RUNNER_TEMP/worldlens-apk"; sha256sum WorldLens-0.8.3-debug.apk > SHA256SUMS.txt)
-
-      # A successful compilation may be inspected even if lint/unit tests fail.
-      # Do not call it a validated release until tests and physical demo pass.
-      - name: Save compiled APK
-        uses: actions/upload-artifact@v7
-        with:
-          name: WorldLens-0.8.3-debug
-          path: ${{ runner.temp }}/worldlens-apk/
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Report automated Flutter checks
-        env:
-          ANALYZE: ${{ steps.analyze.outcome }}
-          TESTS: ${{ steps.tests.outcome }}
-        run: |
-          printf 'Flutter analysis: %s\nFlutter tests: %s\n' "$ANALYZE" "$TESTS" >> "$GITHUB_STEP_SUMMARY"
-          echo "The artifact is a debug APK, not a tested release or a claim of physical-device acceptance." >> "$GITHUB_STEP_SUMMARY"
-          test "$ANALYZE" = success && test "$TESTS" = success
