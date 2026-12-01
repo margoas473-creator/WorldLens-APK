@@ -1,0 +1,115 @@
+name: Build WorldLens 0.8.3 Android APK
+
+# Use a dedicated build branch. Do not change the team's default branch.
+on:
+  push:
+    branches:
+      - worldlens-0.8.3-apk
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: worldlens-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: source/mobile
+    env:
+      FLUTTER_VERSION: '3.47.6'
+    steps:
+      - name: Check out exact project revision
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Reconstruct exact corrected source
+        working-directory: .
+        run: |
+          set -euo pipefail
+          git init source
+          git -C source remote add origin https://github.com/husse1n10/WorldLens_describe-the-world.git
+          git -C source -c core.autocrlf=false fetch --depth 1 origin 62a7a0831e824e895bbbc13e986a87216db62bfb
+          git -C source -c core.autocrlf=false checkout --detach FETCH_HEAD
+          test "$(git -C source rev-parse HEAD)" = 62a7a0831e824e895bbbc13e986a87216db62bfb
+          cp -a overlay/mobile/. source/mobile/
+          python3 verify_mobile.py source mobile-sha256.json
+
+      - name: Configure the JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install the project's Flutter SDK
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/flutter/bin/flutter" --version
+          "$RUNNER_TEMP/flutter/bin/flutter" config --no-analytics
+          "$RUNNER_TEMP/flutter/bin/flutter" precache --android
+
+      - name: Prepare Android SDK
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$sdk" && test -d "$sdk"
+          command -v sdkmanager
+          sdkmanager "platforms;android-35" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+          flutter doctor -v
+
+      - name: Resolve pinned Dart dependencies
+        run: flutter pub get
+
+      - name: Analyze Flutter source
+        id: analyze
+        continue-on-error: true
+        run: flutter analyze
+
+      - name: Run Flutter tests
+        id: tests
+        continue-on-error: true
+        run: flutter test
+
+      - name: Compile a signed debug APK
+        run: flutter build apk --debug
+
+      - name: Verify actual APK and compute checksum
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/worldlens-apk"
+          apk="$RUNNER_TEMP/worldlens-apk/WorldLens-0.8.3-debug.apk"
+          cp build/app/outputs/flutter-apk/app-debug.apk "$apk"
+          test -s "$apk"
+          unzip -tq "$apk"
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          signer="$sdk/build-tools/36.0.0/apksigner"
+          "$signer" verify --verbose --print-certs "$apk"
+          (cd "$RUNNER_TEMP/worldlens-apk"; sha256sum WorldLens-0.8.3-debug.apk > SHA256SUMS.txt)
+
+      # A successful compilation may be inspected even if lint/unit tests fail.
+      # Do not call it a validated release until tests and physical demo pass.
+      - name: Save compiled APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: WorldLens-0.8.3-debug
+          path: ${{ runner.temp }}/worldlens-apk/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Report automated Flutter checks
+        env:
+          ANALYZE: ${{ steps.analyze.outcome }}
+          TESTS: ${{ steps.tests.outcome }}
+        run: |
+          printf 'Flutter analysis: %s\nFlutter tests: %s\n' "$ANALYZE" "$TESTS" >> "$GITHUB_STEP_SUMMARY"
+          echo "The artifact is a debug APK, not a tested release or a claim of physical-device acceptance." >> "$GITHUB_STEP_SUMMARY"
+          test "$ANALYZE" = success && test "$TESTS" = success
